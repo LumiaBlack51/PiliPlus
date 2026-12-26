@@ -60,6 +60,41 @@ void main() {
     },
   );
 
+  test(
+    'rejects incomplete, inconsistent and oversized probe responses',
+    () async {
+      const primary = 'http://127.0.0.1:1/failed';
+      final value = selector();
+      for (final (range, length) in [
+        ('bytes 0-65535/65536', 65535),
+        ('bytes 0-65535/65536', 65537),
+        ('bytes 0-65535/1000000', 65536),
+        ('bytes 0-65535/*', 65536),
+        ('bytes 1-65536/65537', 65536),
+        ('bytes 0-262143/262143', 262144),
+        ('bytes 0-262144/262145', 262145),
+        ('bytes 0-262143/1000000', 262143),
+      ]) {
+        final backup = await server((request) async {
+          request.response
+            ..statusCode = HttpStatus.partialContent
+            ..headers.set('content-range', range)
+            ..add(Uint8List(length));
+          await request.response.close();
+        });
+        expect(
+          await value.select(
+            [primary, backup],
+            fallback: primary,
+            avoidHost: Uri.parse(primary).authority,
+          ),
+          primary,
+          reason: '$range with $length bytes',
+        );
+      }
+    },
+  );
+
   test('cached host performance avoids repeating probes', () async {
     var requests = 0;
     final first = await server((request) async {

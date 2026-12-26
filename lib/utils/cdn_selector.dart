@@ -12,6 +12,7 @@ class CdnSelector {
   bool _cancelled = false;
   static final Map<String, _Health> _history = {};
   static const _sampleBytes = 256 * 1024;
+  static final _probeRange = RegExp(r'^bytes 0-(\d+)/(\d+)$');
   static const _deadline = Duration(milliseconds: 1200);
 
   static List<String> candidates(Iterable<String> urls) {
@@ -36,8 +37,8 @@ class CdnSelector {
     _clients.clear();
   }
 
-  void record(String url, double cost) {
-    if (!_cancelled && cost.isFinite) {
+  void record(String url, double cost, {required int bytes}) {
+    if (!_cancelled && cost.isFinite && bytes >= _sampleBytes) {
       _remember(Uri.parse(url).authority, cost, const Duration(seconds: 120));
     }
   }
@@ -98,7 +99,9 @@ class CdnSelector {
   }
 
   Future<double> _probe(String url) async {
-    final client = HttpClient()..connectionTimeout = _deadline;
+    final client = HttpClient()
+      ..autoUncompress = false
+      ..connectionTimeout = _deadline;
     _clients.add(client);
     final watch = Stopwatch()..start();
     final host = Uri.parse(url).authority;
@@ -119,23 +122,32 @@ class CdnSelector {
       request.headers
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, 'https://www.bilibili.com')
+        ..set(HttpHeaders.acceptEncodingHeader, 'identity')
         ..set(HttpHeaders.rangeHeader, 'bytes=0-${_sampleBytes - 1}');
       final response = await request.close().timeout(_deadline);
-      if (response.statusCode != HttpStatus.partialContent ||
-          !(response.headers
-                  .value(HttpHeaders.contentRangeHeader)
-                  ?.startsWith('bytes 0-') ??
-              false)) {
-        cacheable = false;
+      cacheable = false;
+      final range = _probeRange.firstMatch(
+        response.headers.value(HttpHeaders.contentRangeHeader) ?? '',
+      );
+      if (response.statusCode != HttpStatus.partialContent || range == null) {
         return double.infinity;
       }
+      final total = int.tryParse(range[2]!);
+      if (total == null || total <= 0) return double.infinity;
+      final expected = total < _sampleBytes ? total : _sampleBytes;
+      if (int.tryParse(range[1]!) != expected - 1 ||
+          (response.contentLength >= 0 && response.contentLength != expected)) {
+        return double.infinity;
+      }
+      // A complete short track is usable, but too small to rate the host.
+      cacheable = expected == _sampleBytes;
       await for (final chunk in response.timeout(_deadline)) {
         if (_cancelled || expired) break;
         firstByte = firstByte == 0 ? watch.elapsedMicroseconds : firstByte;
         bytes += chunk.length;
-        if (bytes >= _sampleBytes) break;
+        if (bytes > expected) break;
       }
-      if (!_cancelled && !expired && bytes >= _sampleBytes) {
+      if (!_cancelled && !expired && bytes == expected) {
         final transfer = (watch.elapsedMicroseconds - firstByte).clamp(
           1000,
           1200000,

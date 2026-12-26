@@ -339,7 +339,7 @@ class AdaptiveMediaSource {
       final seconds = max(watch.elapsedMicroseconds / 1000000, 0.001);
       final rate = bytes.length / seconds;
       final cost = 1024 * 1024 / rate * 1000;
-      _selector.record(track.url, cost);
+      _selector.record(track.url, cost, bytes: bytes.length);
       track.slowChunks =
           track.bitrate != null && rate * 8 < track.bitrate! * 0.8
           ? track.slowChunks + 1

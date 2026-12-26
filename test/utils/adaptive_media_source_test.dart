@@ -4,8 +4,76 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:PiliPlus/utils/adaptive_media_source.dart';
+import 'package:PiliPlus/utils/cdn_selector.dart';
 
 void main() {
+  for (final (size, initialize) in [
+    (65536, true),
+    (262143, true),
+    (262144, true),
+    (65536, false),
+  ]) {
+    test(
+      'relays a complete $size-byte backup (initialize: $initialize)',
+      () async {
+        final primary = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final backup = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        primary.listen((request) async {
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+          await request.response.close();
+        });
+        final ranges = <String?>[];
+        backup.listen((request) async {
+          ranges.add(request.headers.value('range'));
+          final total = request.uri.path.endsWith('/long') ? 1000000 : size;
+          final count = total.clamp(1, 262144);
+          request.response
+            ..statusCode = HttpStatus.partialContent
+            ..headers.set('content-range', 'bytes 0-${count - 1}/$total')
+            ..contentLength = count
+            ..add(Uint8List(count));
+          await request.response.close();
+        });
+        final a = 'http://127.0.0.1:${primary.port}/video';
+        final b = 'http://127.0.0.1:${backup.port}/video';
+        final track = CdnMediaTrack(url: a, candidates: [a, b]);
+        final source = await AdaptiveMediaSource.create(
+          tracks: [track],
+          userAgent: 'test',
+        );
+        final client = HttpClient();
+        try {
+          if (initialize) {
+            await source.initialize();
+            expect(track.url, b);
+          }
+          final request = await client.getUrl(Uri.parse(source.url(0)));
+          final response = await request.close();
+          final length = await response.fold<int>(
+            0,
+            (n, bytes) => n + bytes.length,
+          );
+          expect(response.statusCode, HttpStatus.ok);
+          expect(length, size);
+          expect(track.url, b);
+          expect(ranges.first, 'bytes=0-262143');
+
+          // Short probes and playback reads must not skew a later long track.
+          final before = ranges.length;
+          final selector = CdnSelector(userAgent: 'test');
+          final next = await selector.select([a, '$b/long'], fallback: a);
+          expect(next, '$b/long');
+          expect(ranges.length, before + (size < 262144 ? 1 : 0));
+        } finally {
+          client.close(force: true);
+          await source.close();
+          await primary.close(force: true);
+          await backup.close(force: true);
+        }
+      },
+    );
+  }
+
   test('low bitrate streams use bounded four-second ranges', () async {
     const size = 512 * 1024;
     final ranges = <int>[];
